@@ -70,7 +70,7 @@ jobs:
           gradle-version: "8.11.1"
           cache-provider: basic
           validate-wrappers: false
-      - run: gradle --no-daemon --max-workers=1 clean test assembleDebug assembleDebugAndroidTest
+      - run: gradle --no-daemon --max-workers=1 --stacktrace clean test assembleDebug assembleDebugAndroidTest
         working-directory: apps/android
 
   migration-validation:
