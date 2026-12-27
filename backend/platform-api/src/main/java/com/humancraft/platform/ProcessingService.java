@@ -47,6 +47,10 @@ public class ProcessingService {
         if (correlationId == null || correlationId.isBlank()) {
             correlationId = UUID.randomUUID().toString();
         }
+        // Serialize this tenant's idempotency check across API instances.
+        if (jdbc.queryForList("SELECT id FROM tenants WHERE id = ? FOR UPDATE", tenantUuid).isEmpty()) {
+            throw new SecurityException("Tenant does not exist");
+        }
         Map<String, Object> existing = jobs.get(tenantId + ":" + idempotencyKey);
         if (existing == null) {
             try {
@@ -77,7 +81,6 @@ public class ProcessingService {
         job.put("maxAttempts", 3);
         job.put("createdAt", Instant.now().toString());
         job.put("updatedAt", Instant.now().toString());
-        jobs.put(tenantId + ":" + idempotencyKey, job);
         jdbc.update("""
             INSERT INTO processing_jobs
             (id, tenant_id, asset_id, idempotency_key, correlation_id, operation, status, attempts, max_attempts)
@@ -94,6 +97,7 @@ public class ProcessingService {
                 "correlationId", correlationId,
                 "operation", operation
             ))));
+        jobs.put(tenantId + ":" + idempotencyKey, job);
         queue.addLast(Map.of(
             "schemaVersion", 1,
             "jobId", id,

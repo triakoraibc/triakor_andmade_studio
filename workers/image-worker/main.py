@@ -18,6 +18,7 @@ from PIL import Image, UnidentifiedImageError
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("humancraft.image_worker")
 MAX_SOURCE_BYTES = 20 * 1024 * 1024
+MAX_TRANSPORT_RETRIES = 10
 stop_event = threading.Event()
 consumer_ready = threading.Event()
 
@@ -47,7 +48,7 @@ def _config() -> dict[str, Any]:
     token = os.environ.get("WORKER_SHARED_TOKEN", "")
     if len(token.encode("utf-8")) < 32:
         raise RuntimeError("WORKER_SHARED_TOKEN must contain at least 32 UTF-8 bytes")
-    return {
+    config = {
         "api_url": os.environ.get("PLATFORM_API_URL", "http://127.0.0.1:8080").rstrip("/"),
         "worker_token": token,
         "rabbit_host": os.environ.get("RABBITMQ_HOST", "127.0.0.1"),
@@ -59,6 +60,9 @@ def _config() -> dict[str, Any]:
         "retry_queue": os.environ.get("RABBITMQ_RETRY_QUEUE", "humancraft.processing.retry"),
         "dead_letter_queue": os.environ.get("RABBITMQ_DEAD_LETTER_QUEUE", "humancraft.processing.dead"),
         "retry_delay_ms": int(os.environ.get("RABBITMQ_RETRY_DELAY_MS", "2000")),
+        "transport_max_retries": int(
+            os.environ.get("WORKER_TRANSPORT_MAX_RETRIES", str(MAX_TRANSPORT_RETRIES))
+        ),
         "api_timeout_seconds": float(os.environ.get("PLATFORM_API_TIMEOUT_SECONDS", "10")),
         "test_fail_job_id": os.environ.get("WORKER_TEST_FAIL_JOB_ID", ""),
         "test_fail_first_attempts": int(os.environ.get("WORKER_TEST_FAIL_FIRST_ATTEMPTS", "0")),
@@ -66,6 +70,9 @@ def _config() -> dict[str, Any]:
             os.environ.get("WORKER_TEST_PROCESSING_DELAY_SECONDS", "0")
         ),
     }
+    if config["transport_max_retries"] < 1:
+        raise RuntimeError("WORKER_TRANSPORT_MAX_RETRIES must be at least 1")
+    return config
 
 
 def validate_message(body: bytes, message_id: str | None) -> dict[str, Any]:
@@ -190,13 +197,28 @@ def _publish_retry(
     config: dict[str, Any],
     body: bytes,
     properties: pika.BasicProperties,
+    failure_code: str,
 ) -> None:
     previous_headers = properties.headers or {}
     headers = dict(previous_headers)
-    headers["x-worker-retry-count"] = int(headers.get("x-worker-retry-count", 0)) + 1
+    retry_count = headers.get("x-worker-retry-count", 0)
+    max_retries = config.get("transport_max_retries", MAX_TRANSPORT_RETRIES)
+    if type(retry_count) is not int or retry_count < 0:
+        destination = config["dead_letter_queue"]
+        headers["x-worker-dead-letter-reason"] = "INVALID_TRANSPORT_RETRY_COUNT"
+        retry_count = 0
+        headers["x-worker-retry-count"] = retry_count
+    elif retry_count >= max_retries:
+        destination = config["dead_letter_queue"]
+        headers["x-worker-dead-letter-reason"] = failure_code
+    else:
+        retry_count += 1
+        destination = config["retry_queue"]
+        headers["x-worker-retry-count"] = retry_count
+
     channel.basic_publish(
         exchange="",
-        routing_key=config["retry_queue"],
+        routing_key=destination,
         body=body,
         properties=pika.BasicProperties(
             content_type="application/json",
@@ -206,6 +228,12 @@ def _publish_retry(
             headers=headers,
         ),
         mandatory=True,
+    )
+    _json_log(
+        "transport_retry_scheduled" if destination == config["retry_queue"] else "transport_retry_dead_lettered",
+        retry_count=retry_count,
+        failure_code=failure_code,
+        message_id=properties.message_id,
     )
 
 
@@ -239,7 +267,7 @@ def _consume_message(
             )
         except WorkerApiUnavailable as api_error:
             _json_log("invalid_message_callback_unavailable", error=str(api_error), job_id=job_id)
-            _publish_retry(channel, config, body, properties)
+            _publish_retry(channel, config, body, properties, "INVALID_MESSAGE_CALLBACK_UNAVAILABLE")
             channel.basic_ack(delivery_tag=method.delivery_tag)
             return
         except WorkerApiError as api_error:
@@ -285,7 +313,7 @@ def _consume_message(
         )
     except WorkerApiUnavailable as exc:
         _json_log("api_unavailable_before_processing", error=str(exc), **context)
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "API_UNAVAILABLE_BEFORE_PROCESSING")
         channel.basic_ack(delivery_tag=method.delivery_tag)
         return
     except WorkerApiError as exc:
@@ -303,7 +331,7 @@ def _consume_message(
         _json_log("terminal_delivery_dead_lettered", status=status, **context)
         return
     if status != "PROCESSING":
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "UNEXPECTED_PROCESSING_STATE")
         channel.basic_ack(delivery_tag=method.delivery_tag)
         _json_log("unexpected_start_state_retried", status=status, **context)
         return
@@ -357,11 +385,11 @@ def _consume_message(
         )
     except WorkerApiUnavailable as exc:
         _json_log("api_unavailable_during_processing", attempt=attempt, error=str(exc), **context)
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "API_UNAVAILABLE_DURING_PROCESSING")
         channel.basic_ack(delivery_tag=method.delivery_tag)
     except WorkerApiError as exc:
         _json_log("api_rejected_worker_call", attempt=attempt, status=exc.status, **context)
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "API_REJECTED_WORKER_CALL")
         channel.basic_ack(delivery_tag=method.delivery_tag)
     except ProcessingFailure as exc:
         _finish_failed_delivery(channel, method.delivery_tag, config, message, attempt, exc, body, properties)
@@ -400,12 +428,12 @@ def _finish_failed_delivery(
         )
     except (WorkerApiUnavailable, WorkerApiError) as exc:
         _json_log("failure_callback_unavailable", attempt=attempt, error=str(exc), **context)
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "FAILURE_CALLBACK_UNAVAILABLE")
         channel.basic_ack(delivery_tag=delivery_tag)
         return
 
     if result.get("status") == "RETRYING" and result.get("retry") is True:
-        _publish_retry(channel, config, body, properties)
+        _publish_retry(channel, config, body, properties, "JOB_RETRY")
         channel.basic_ack(delivery_tag=delivery_tag)
         _json_log("job_retry_scheduled", attempt=attempt, code=failure.code, **context)
         return

@@ -11,6 +11,11 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import java.time.Instant;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,6 +31,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -51,6 +58,7 @@ class ProcessingIntegrationTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired MockMvc mockMvc;
     @Autowired JwtDecoder jwtDecoder;
+    @Autowired PlatformTransactionManager transactionManager;
 
     String tenantA;
     String tenantB;
@@ -73,7 +81,8 @@ class ProcessingIntegrationTest {
                 correlation_id VARCHAR(200), operation VARCHAR(100), status VARCHAR(30),
                 attempts INTEGER, max_attempts INTEGER, worker_id VARCHAR(200),
                 lease_expires_at TIMESTAMP, last_error VARCHAR(4000), created_at TIMESTAMP DEFAULT now(),
-                updated_at TIMESTAMP DEFAULT now(), cancelled_at TIMESTAMP
+                updated_at TIMESTAMP DEFAULT now(), cancelled_at TIMESTAMP,
+                UNIQUE (tenant_id, idempotency_key)
             )
             """);
         jdbc.execute("""
@@ -146,6 +155,44 @@ class ProcessingIntegrationTest {
         ProcessingService restarted = new ProcessingService(assets, storage, jdbc, new ObjectMapper());
         Map<String,Object> afterRestart = restarted.submit(tenantA, assetId, "same-key", "corr-c", "thumbnail");
         assertEquals(first.get("id"), afterRestart.get("id"));
+    }
+
+    @Test
+    void concurrentDuplicateSubmissionsAcrossServiceInstancesCreateOneJob() throws Exception {
+        String assetId = (String) pngAsset(tenantA).get("id");
+        ProcessingService firstService = new ProcessingService(assets, storage, jdbc, new ObjectMapper());
+        ProcessingService secondService = new ProcessingService(assets, storage, jdbc, new ObjectMapper());
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Map<String, Object>> first = executor.submit(() -> {
+                ready.countDown();
+                start.await();
+                return new TransactionTemplate(transactionManager).execute(status ->
+                    firstService.submit(tenantA, assetId, "concurrent-idem", "corr-a", "thumbnail"));
+            });
+            Future<Map<String, Object>> second = executor.submit(() -> {
+                ready.countDown();
+                start.await();
+                return new TransactionTemplate(transactionManager).execute(status ->
+                    secondService.submit(tenantA, assetId, "concurrent-idem", "corr-b", "thumbnail"));
+            });
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+
+            Map<String, Object> firstJob = first.get(10, TimeUnit.SECONDS);
+            Map<String, Object> secondJob = second.get(10, TimeUnit.SECONDS);
+            assertEquals(firstJob.get("id"), secondJob.get("id"));
+            assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM processing_jobs WHERE tenant_id = ? AND idempotency_key = ?",
+                Integer.class, tenantA, "concurrent-idem"));
+            assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM durable_queue_outbox WHERE tenant_id = ?",
+                Integer.class, tenantA));
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
