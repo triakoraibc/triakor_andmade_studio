@@ -1,4 +1,3 @@
-import io
 import json
 import unittest
 import uuid
@@ -6,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pika
-from PIL import Image
+import cv2
+import numpy as np
 
 from main import (
     ProcessingFailure,
@@ -82,20 +82,56 @@ class WorkerContractTests(unittest.TestCase):
         self.assertIsNone(invalid_message_identity(b"not-json"))
 
     def test_grayscale_transform_is_deterministic_png(self):
-        source = io.BytesIO()
-        Image.new("RGB", (2, 1), color=(200, 30, 10)).save(source, format="PNG")
+        source_ok, source = cv2.imencode(
+            ".png", np.array([[[10, 30, 200], [10, 30, 200]]], dtype=np.uint8))
+        self.assertTrue(source_ok)
 
-        first = _process_grayscale(source.getvalue())
-        second = _process_grayscale(source.getvalue())
+        first = _process_grayscale(source.tobytes())
+        second = _process_grayscale(source.tobytes())
         self.assertEqual(first, second)
-        with Image.open(io.BytesIO(first)) as output:
-            self.assertEqual("PNG", output.format)
-            self.assertEqual("L", output.mode)
-            self.assertEqual((2, 1), output.size)
+        output = cv2.imdecode(np.frombuffer(first, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(2, output.ndim)
+        self.assertEqual((1, 2), output.shape)
+
+    def test_grayscale_transform_accepts_jpeg(self):
+        source_ok, source = cv2.imencode(
+            ".jpg", np.array([[[10, 30, 200], [10, 30, 200]]], dtype=np.uint8))
+        self.assertTrue(source_ok)
+
+        result = _process_grayscale(source.tobytes())
+
+        output = cv2.imdecode(np.frombuffer(result, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(2, output.ndim)
+        self.assertEqual((1, 2), output.shape)
 
     def test_rejects_empty_source(self):
         with self.assertRaises(ProcessingFailure):
             _process_grayscale(b"")
+
+    def test_rejects_invalid_png_payload(self):
+        with self.assertRaises(ProcessingFailure):
+            _process_grayscale(b"\x89PNG\r\n\x1a\ninvalid")
+
+    def test_rejects_oversized_image_header_before_decoding(self):
+        oversized_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + (13).to_bytes(4, "big")
+            + b"IHDR"
+            + (80_000_001).to_bytes(4, "big")
+            + (1).to_bytes(4, "big")
+        )
+        oversized_jpeg = (
+            b"\xff\xd8\xff\xc0\x00\x11\x08"
+            + (65_535).to_bytes(2, "big")
+            + (65_535).to_bytes(2, "big")
+            + b"\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+        )
+        for source in (oversized_png, oversized_jpeg):
+            with self.subTest(format=source[1:4]):
+                with patch("main.cv2.imdecode") as decoder:
+                    with self.assertRaises(ProcessingFailure):
+                        _process_grayscale(source)
+                    decoder.assert_not_called()
 
     def test_transport_retry_increments_header_and_uses_retry_queue(self):
         channel = PublishChannel()

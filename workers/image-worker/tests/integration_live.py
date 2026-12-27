@@ -2,7 +2,6 @@ import base64
 import argparse
 import hashlib
 import hmac
-import io
 import json
 import os
 import time
@@ -11,21 +10,15 @@ import urllib.parse
 import urllib.request
 import uuid
 import unittest
-from pathlib import Path
 
-from PIL import Image
+import cv2
+import numpy as np
 
 
 API_URL = os.environ.get("PLATFORM_API_URL", "http://127.0.0.1:8080").rstrip("/")
 JWT_ISSUER = os.environ["JWT_ISSUER"]
 JWT_HMAC_SECRET = os.environ["JWT_HMAC_SECRET"].encode("utf-8")
 TENANT_ID = os.environ["HUMANCRAFT_TEST_TENANT_ID"]
-OBJECT_STORAGE_ROOT = Path(
-    os.environ.get(
-        "P0_OBJECT_STORAGE_ROOT",
-        "backend/platform-api/data/object-storage",
-    )
-)
 
 
 def _b64url(data: bytes) -> str:
@@ -125,9 +118,12 @@ class LiveProcessingIntegrationTests(unittest.TestCase):
         self.token = _token(TENANT_ID)
 
     def test_api_to_rabbitmq_worker_and_persisted_result(self):
-        image_buffer = io.BytesIO()
-        Image.new("RGB", (8, 8), color=(200, 30, 10)).save(image_buffer, format="PNG")
-        source = image_buffer.getvalue()
+        pixels = np.zeros((8, 8, 3), dtype=np.uint8)
+        pixels[:] = (10, 30, 200)
+        encoded_ok, encoded_source = cv2.imencode(
+            ".png", pixels)
+        self.assertTrue(encoded_ok)
+        source = encoded_source.tobytes()
         boundary = "----p0-" + uuid.uuid4().hex
         multipart = (
             f"--{boundary}\r\n"
@@ -146,8 +142,19 @@ class LiveProcessingIntegrationTests(unittest.TestCase):
         asset = json.loads(response_body)
         source_sha256 = hashlib.sha256(source).hexdigest()
         self.assertEqual(source_sha256, asset["sha256"])
-        original_path = OBJECT_STORAGE_ROOT / TENANT_ID / asset["storageKey"]
-        self.assertEqual(source_sha256, hashlib.sha256(original_path.read_bytes()).hexdigest())
+        self.assertNotIn("storageKey", asset)
+        self.assertNotIn("persistedKey", asset)
+        grant_status, grant_body = _request(
+            "GET", f"/api/v1/assets/{asset['id']}/download-grant", self.token
+        )
+        self.assertEqual(200, grant_status, grant_body.decode("utf-8", errors="replace"))
+        asset_grant = json.loads(grant_body)["grant"]
+        source_status, persisted_source = _request(
+            "GET", f"/api/v1/assets/download?assetId={asset['id']}",
+            self.token, extra_headers={"X-Download-Grant": asset_grant},
+        )
+        self.assertEqual(200, source_status)
+        self.assertEqual(source, persisted_source)
 
         idempotency_key = "p0-live-" + str(uuid.uuid4())
         correlation_id = str(uuid.uuid4())
@@ -190,14 +197,25 @@ class LiveProcessingIntegrationTests(unittest.TestCase):
         self.assertEqual(200, result_status, result_body.decode("utf-8", errors="replace"))
         result = json.loads(result_body)
         self.assertEqual(job["id"], result["jobId"])
-        derivative_path = OBJECT_STORAGE_ROOT / TENANT_ID / result["storageKey"]
-        derivative = derivative_path.read_bytes()
+        self.assertNotIn("storageKey", result)
+        result_grant_status, result_grant_body = _request(
+            "GET", f"/api/v1/jobs/{job['id']}/result/download-grant", self.token
+        )
+        self.assertEqual(200, result_grant_status,
+            result_grant_body.decode("utf-8", errors="replace"))
+        result_grant = json.loads(result_grant_body)["grant"]
+        download_status, derivative = _request(
+            "GET", f"/api/v1/jobs/{job['id']}/result/download", self.token,
+            extra_headers={"X-Download-Grant": result_grant},
+        )
+        self.assertEqual(200, download_status)
         derivative_sha256 = hashlib.sha256(derivative).hexdigest()
         self.assertEqual(result["sha256"], derivative_sha256)
         self.assertNotEqual(source_sha256, derivative_sha256)
-        with Image.open(io.BytesIO(derivative)) as processed:
-            self.assertEqual("L", processed.mode)
-            self.assertEqual((8, 8), processed.size)
+        processed = cv2.imdecode(
+            np.frombuffer(derivative, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(2, processed.ndim)
+        self.assertEqual((8, 8), processed.shape)
 
         other_tenant_token = _token(str(uuid.uuid4()))
         denied_status, _ = _request(

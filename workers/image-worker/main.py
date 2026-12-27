@@ -6,18 +6,22 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from io import BytesIO
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+import cv2
+import numpy as np
 import pika
 from fastapi import FastAPI
-from PIL import Image, UnidentifiedImageError
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("humancraft.image_worker")
 MAX_SOURCE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_PIXELS = 80_000_000
+JPEG_START_OF_FRAME_MARKERS = {
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+}
 MAX_TRANSPORT_RETRIES = 10
 stop_event = threading.Event()
 consumer_ready = threading.Event()
@@ -179,17 +183,80 @@ def _json_call(
     return decoded
 
 
+def _image_dimensions(source: bytes) -> tuple[int, int] | None:
+    if source.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(source) < 24 or source[12:16] != b"IHDR":
+            return None
+        return int.from_bytes(source[16:20], "big"), int.from_bytes(source[20:24], "big")
+
+    if not source.startswith(b"\xff\xd8"):
+        return None
+    offset = 2
+    while offset < len(source):
+        if source[offset] != 0xFF:
+            return None
+        while offset < len(source) and source[offset] == 0xFF:
+            offset += 1
+        if offset >= len(source):
+            return None
+        marker = source[offset]
+        offset += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if offset + 2 > len(source):
+            return None
+        segment_length = int.from_bytes(source[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(source):
+            return None
+        if marker in JPEG_START_OF_FRAME_MARKERS:
+            if segment_length < 7:
+                return None
+            height = int.from_bytes(source[offset + 3:offset + 5], "big")
+            width = int.from_bytes(source[offset + 5:offset + 7], "big")
+            return width, height
+        if marker == 0xDA:
+            return None
+        offset += segment_length
+    return None
+
+
 def _process_grayscale(source: bytes) -> bytes:
     if not source or len(source) > MAX_SOURCE_BYTES:
         raise ProcessingFailure("SOURCE_SIZE_INVALID", "Source is empty or exceeds 20 MiB", False)
+    if not (source.startswith(b"\x89PNG\r\n\x1a\n") or source.startswith(b"\xff\xd8\xff")):
+        raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source must be a PNG or JPEG image", False)
+    dimensions = _image_dimensions(source)
+    if dimensions is None:
+        raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source image dimensions could not be read", False)
+    width, height = dimensions
+    if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+        raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source image dimensions exceed the pixel limit", False)
     try:
-        with Image.open(BytesIO(source)) as image:
-            image.load()
-            result = BytesIO()
-            image.convert("L").save(result, format="PNG", optimize=False, compress_level=9)
-            return result.getvalue()
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        image = cv2.imdecode(np.frombuffer(source, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        if image is None or image.ndim not in (2, 3):
+            raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source image could not be decoded", False)
+        decoded_height, decoded_width = image.shape[:2]
+        if decoded_width != width or decoded_height != height:
+            raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Decoded image dimensions do not match its header", False)
+        if image.ndim == 2:
+            grayscale = image
+        elif image.shape[2] == 3:
+            grayscale = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        elif image.shape[2] == 4:
+            grayscale = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+        else:
+            raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source image has an unsupported channel layout", False)
+    except cv2.error as exc:
         raise ProcessingFailure("SOURCE_IMAGE_INVALID", "Source image could not be decoded", False) from exc
+
+    try:
+        success, result = cv2.imencode(
+            ".png", grayscale, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    except cv2.error as exc:
+        raise ProcessingFailure("RESULT_ENCODING_FAILED", "Could not encode grayscale result", True) from exc
+    if not success:
+        raise ProcessingFailure("RESULT_ENCODING_FAILED", "Could not encode grayscale result", True)
+    return result.tobytes()
 
 
 def _publish_retry(
