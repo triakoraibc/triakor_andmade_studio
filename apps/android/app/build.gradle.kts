@@ -14,6 +14,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-P0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -25,12 +26,9 @@ android {
         compose = true
     }
 
-    // BLK-001: the host that ran `clean test assembleDebug` has run out of
-    // native memory (OS-level malloc failures in hs_err_pid*.log), not JVM
-    // heap. The test JVM used to run in parallel with the Gradle launcher
-    // JVM and the Kotlin/AAPT2/D8 worker processes; capping it to a single,
-    // small-heap, never-restarted fork reduces peak concurrent native
-    // memory during the test phase.
+    // Keep test forks serialized and bounded on hosts with limited native
+    // memory; prior JVM crash logs show host allocation failures, not a
+    // Java heap exhaustion that would be fixed by increasing Xmx.
     testOptions {
         unitTests.all {
             it.maxParallelForks = 1
@@ -46,4 +44,6 @@ dependencies {
     implementation("androidx.compose.material3:material3:1.3.2")
     implementation("androidx.compose.ui:ui-tooling-preview:1.8.3")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.8.3")
+    debugImplementation("androidx.compose.ui:ui-test-manifest:1.8.3")
 }
