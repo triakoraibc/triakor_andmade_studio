@@ -85,11 +85,9 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
-      POSTGRES_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
       SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/humancraft
       SPRING_DATASOURCE_USERNAME: humancraft_app
       SPRING_FLYWAY_USERNAME: humancraft
-      SPRING_FLYWAY_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
       JWT_ISSUER: https://ci.invalid
       JWT_AUDIENCE: humancraft-platform-api
       RABBITMQ_ENABLED: "false"
@@ -104,11 +102,19 @@ jobs:
           cache: maven
       - name: Generate ephemeral application secrets
         run: |
+          postgres_password="ci-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf '::add-mask::%s\n' "$postgres_password"
+          printf 'SPRING_FLYWAY_PASSWORD=%s\n' "$postgres_password" >> "$GITHUB_ENV"
           app_password="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$app_password"
           printf 'HUMANCRAFT_APP_DB_PASSWORD=%s\n' "$app_password" >> "$GITHUB_ENV"
           printf 'SPRING_DATASOURCE_PASSWORD=%s\n' "$app_password" >> "$GITHUB_ENV"
-          printf 'JWT_HMAC_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$GITHUB_ENV"
-          printf 'OBJECT_STORAGE_SIGNING_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          jwt_secret="$(openssl rand -hex 32)"
+          signing_secret="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$jwt_secret"
+          printf '::add-mask::%s\n' "$signing_secret"
+          printf 'JWT_HMAC_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'OBJECT_STORAGE_SIGNING_SECRET=%s\n' "$signing_secret" >> "$GITHUB_ENV"
           printf 'OBJECT_STORAGE_ROOT=%s/object-storage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Apply migrations and verify application startup
         working-directory: backend/platform-api
@@ -158,7 +164,7 @@ jobs:
         run: |
           for attempt in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:4566/_localstack/health \
-                | grep -q '"s3": "running"'; then
+                | grep -Eq '"s3"[[:space:]]*:[[:space:]]*"(running|available)"'; then
               exit 0
             fi
             sleep 2
