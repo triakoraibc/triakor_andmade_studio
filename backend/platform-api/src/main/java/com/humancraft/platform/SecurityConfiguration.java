@@ -101,7 +101,9 @@ public class SecurityConfiguration {
         CorsConfiguration configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(Arrays.asList(allowedOrigins.split(",")));
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "Idempotency-Key", "X-Tenant-ID", "X-Correlation-ID"));
+        configuration.setAllowedHeaders(List.of(
+            "Authorization", "Content-Type", "Idempotency-Key", "X-Tenant-ID",
+            "X-Correlation-ID", "X-Download-Grant"));
         configuration.setAllowCredentials(false);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

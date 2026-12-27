@@ -1,7 +1,9 @@
 package com.humancraft.platform;
 
 import java.util.Map;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -95,6 +97,48 @@ public class ProcessingController {
                 "message", "Processing result was not found",
                 "retryable", false
             ));
+        }
+    }
+
+    @GetMapping("/{jobId}/result/download-grant")
+    public ResponseEntity<Map<String, Object>> resultDownloadGrant(
+            @RequestHeader("X-Tenant-ID") String tenantId,
+            @PathVariable String jobId) {
+        try {
+            tenantAuthorization.requireMembership(tenantId);
+            return ResponseEntity.ok(Map.of(
+                "grant", processing.createResultDownloadAuthorization(tenantId, jobId),
+                "expiresInSeconds", AssetService.DOWNLOAD_GRANT_TTL_SECONDS));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                "code", "TENANT_FORBIDDEN",
+                "message", "Authenticated principal is not authorized for this tenant",
+                "retryable", false
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                "code", "RESULT_NOT_FOUND",
+                "message", "Processing result was not found",
+                "retryable", false
+            ));
+        }
+    }
+
+    @GetMapping("/{jobId}/result/download")
+    public ResponseEntity<byte[]> downloadResult(
+            @RequestHeader("X-Tenant-ID") String tenantId,
+            @PathVariable String jobId,
+            @RequestHeader("X-Download-Grant") String authorization) {
+        try {
+            tenantAuthorization.requireMembership(tenantId);
+            return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"result.bin\"")
+                .body(processing.downloadResult(tenantId, jobId, authorization));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.notFound().build();
         }
     }
 

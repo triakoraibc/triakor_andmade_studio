@@ -2,6 +2,7 @@ package com.humancraft.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -30,6 +31,8 @@ import org.springframework.security.oauth2.jwt.JwtException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -117,6 +120,11 @@ class ProcessingIntegrationTest {
 
     private Map<String, Object> pngAsset(String tenant) {
         return assets.register(tenant, new MockMultipartFile("file", "source.png", "image/png", VALID_PNG));
+    }
+
+    private RequestPostProcessor tenantJwt(String tenant, String role) {
+        return jwt().jwt(token -> token.claim("tenant_ids", java.util.List.of(tenant)))
+            .authorities(new SimpleGrantedAuthority("ROLE_" + role));
     }
 
     @Test
@@ -241,6 +249,10 @@ class ProcessingIntegrationTest {
         assertEquals("PROCESSING", started.get("status"));
         ProcessingService.WorkerSource source = processing.getWorkerSource(tenantA, (String) job.get("id"));
         assertArrayEquals(VALID_PNG, source.content());
+        Map<String, Object> duplicateDelivery = processing.beginWorkerAttempt(
+            tenantA, (String) job.get("id"), (String) asset.get("id"),
+            (String) job.get("correlationId"), "duplicate-delivery-worker");
+        assertEquals("PROCESSING", duplicateDelivery.get("status"));
 
         String checksum = java.util.HexFormat.of().formatHex(
             MessageDigest.getInstance("SHA-256").digest(VALID_PNG));
@@ -355,12 +367,96 @@ class ProcessingIntegrationTest {
         Map<String,Object> asset = pngAsset(tenantA);
         String authorization = assets.createDownloadAuthorization(tenantA,(String)asset.get("id"));
         assertNotNull(authorization);
+        assertFalse(authorization.contains("assets/"));
         assertArrayEquals(VALID_PNG,
             assets.download(tenantA,(String)asset.get("id"),authorization));
         assertThrows(SecurityException.class, () -> assets.download(tenantB,(String)asset.get("id"),authorization));
         byte[] oversized = new byte[20 * 1024 * 1024 + 1];
         assertThrows(IllegalArgumentException.class, () -> assets.register(tenantA,
             new MockMultipartFile("file","large.png","image/png",oversized)));
+    }
+
+    @Test
+    void downloadGrantExpiresAndIsBoundToItsResource() throws InterruptedException {
+        String resourceId = UUID.randomUUID().toString();
+        String otherResourceId = UUID.randomUUID().toString();
+        String grant = storage.createDownloadAuthorization(tenantA, resourceId, 1);
+        assertTrue(storage.authorizeDownload(tenantA, resourceId, grant));
+        assertFalse(storage.authorizeDownload(tenantA, otherResourceId, grant));
+        Thread.sleep(1100);
+        assertFalse(storage.authorizeDownload(tenantA, resourceId, grant));
+    }
+
+    @Test
+    void assetApiHidesStorageKeyAndDownloadsWithHeaderGrant() throws Exception {
+        MockMultipartFile file = new MockMultipartFile("file", "source.png", "image/png", VALID_PNG);
+        MvcResult registered = mockMvc.perform(multipart("/api/v1/assets")
+                .file(file)
+                .header("X-Tenant-ID", tenantA)
+                .with(tenantJwt(tenantA, "ASSET_WRITE")))
+            .andExpect(status().isCreated())
+            .andReturn();
+        String assetJson = registered.getResponse().getContentAsString();
+        assertFalse(assetJson.contains("storageKey"));
+        assertFalse(assetJson.contains("persistedKey"));
+        String assetId = new ObjectMapper().readTree(assetJson).get("id").asText();
+
+        MvcResult grantResponse = mockMvc.perform(get("/api/v1/assets/{assetId}/download-grant", assetId)
+                .header("X-Tenant-ID", tenantA)
+                .with(tenantJwt(tenantA, "ASSET_READ")))
+            .andExpect(status().isOk())
+            .andReturn();
+        String grant = new ObjectMapper().readTree(
+            grantResponse.getResponse().getContentAsString()).get("grant").asText();
+        assertFalse(grant.contains("assets/"));
+
+        byte[] downloaded = mockMvc.perform(get("/api/v1/assets/download")
+                .param("assetId", assetId)
+                .header("X-Tenant-ID", tenantA)
+                .header("X-Download-Grant", grant)
+                .with(tenantJwt(tenantA, "ASSET_READ")))
+            .andExpect(status().isOk())
+            .andReturn()
+            .getResponse()
+            .getContentAsByteArray();
+        assertArrayEquals(VALID_PNG, downloaded);
+    }
+
+    @Test
+    void resultApiHidesStorageKeyAndDownloadsWithHeaderGrant() throws Exception {
+        Map<String, Object> asset = pngAsset(tenantA);
+        Map<String, Object> job = processing.submit(
+            tenantA, (String) asset.get("id"), "result-download-idem", "result-download-correlation", "thumbnail");
+        processing.beginWorkerAttempt(tenantA, (String) job.get("id"), (String) asset.get("id"),
+            (String) job.get("correlationId"), "result-download-worker");
+        processing.completeFromWorker(tenantA, (String) job.get("id"), VALID_PNG, "image/png",
+            java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(VALID_PNG)));
+
+        MvcResult resultResponse = mockMvc.perform(get("/api/v1/jobs/{jobId}/result", job.get("id"))
+                .header("X-Tenant-ID", tenantA)
+                .with(tenantJwt(tenantA, "JOB_READ")))
+            .andExpect(status().isOk())
+            .andReturn();
+        assertFalse(resultResponse.getResponse().getContentAsString().contains("storageKey"));
+
+        MvcResult grantResponse = mockMvc.perform(
+                get("/api/v1/jobs/{jobId}/result/download-grant", job.get("id"))
+                    .header("X-Tenant-ID", tenantA)
+                    .with(tenantJwt(tenantA, "JOB_READ")))
+            .andExpect(status().isOk())
+            .andReturn();
+        String grant = new ObjectMapper().readTree(
+            grantResponse.getResponse().getContentAsString()).get("grant").asText();
+
+        byte[] downloaded = mockMvc.perform(get("/api/v1/jobs/{jobId}/result/download", job.get("id"))
+                .header("X-Tenant-ID", tenantA)
+                .header("X-Download-Grant", grant)
+                .with(tenantJwt(tenantA, "JOB_READ")))
+            .andExpect(status().isOk())
+            .andReturn()
+            .getResponse()
+            .getContentAsByteArray();
+        assertArrayEquals(VALID_PNG, downloaded);
     }
 
     @Test
@@ -411,7 +507,8 @@ class ProcessingIntegrationTest {
         byte[] content = new byte[]{4, 5, 6};
         storage.put(tenantA, key, content, "application/octet-stream");
         LocalObjectStorage restarted = new LocalObjectStorage(
-            "test-object-storage-signing-secret-at-least-32", "target/test-object-storage");
+            new DownloadGrantSigner("test-object-storage-signing-secret-at-least-32"),
+            "target/test-object-storage");
         assertArrayEquals(content, restarted.get(tenantA, key));
         assertThrows(IllegalArgumentException.class,
             () -> restarted.get(tenantA, "../../outside.bin"));

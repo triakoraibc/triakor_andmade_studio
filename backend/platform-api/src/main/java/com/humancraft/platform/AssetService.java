@@ -18,6 +18,7 @@ import org.springframework.web.multipart.MultipartFile;
 @Service
 public class AssetService {
     static final long MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+    static final long DOWNLOAD_GRANT_TTL_SECONDS = 300;
     private final ObjectStorage storage;
     private final Map<String, Map<String, Object>> assets = new ConcurrentHashMap<>();
     private final JdbcTemplate jdbc;
@@ -25,6 +26,14 @@ public class AssetService {
     public AssetService(ObjectStorage storage, JdbcTemplate jdbc) {
         this.storage = storage;
         this.jdbc = jdbc;
+    }
+
+    private String sha256(byte[] content) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
     }
 
     @Transactional
@@ -41,7 +50,7 @@ public class AssetService {
             String sha256 = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
             String id = UUID.randomUUID().toString();
             String storageKey = "assets/" + id + "-" + UUID.randomUUID();
-            String persistedKey = storage.put(tenantId, storageKey, bytes, file.getContentType());
+            storage.put(tenantId, storageKey, bytes, file.getContentType());
             Map<String, Object> asset = new ConcurrentHashMap<>();
             asset.put("id", id);
             asset.put("tenantId", tenantId);
@@ -50,7 +59,6 @@ public class AssetService {
             asset.put("sizeBytes", bytes.length);
             asset.put("sha256", sha256);
             asset.put("storageKey", storageKey);
-            asset.put("persistedKey", persistedKey);
             asset.put("signatureValid", true);
             asset.put("status", "PRESERVED");
             assets.put(tenantId + ":" + id, asset);
@@ -102,7 +110,6 @@ public class AssetService {
                 loaded.put("sizeBytes", asset.get("size_bytes"));
                 loaded.put("sha256", asset.get("sha256").toString().trim());
                 loaded.put("storageKey", asset.get("storage_key"));
-                loaded.put("persistedKey", asset.get("storage_key"));
                 loaded.put("signatureValid", asset.get("signature_valid"));
                 loaded.put("status", asset.get("status"));
                 assets.put(tenantId + ":" + assetId, loaded);
@@ -118,12 +125,18 @@ public class AssetService {
         return Map.copyOf(asset);
     }
 
+    @Transactional
     public byte[] download(String tenantId, String assetId, String authorization) {
         Map<String, Object> asset = get(tenantId, assetId);
         String storageKey = (String) asset.get("storageKey");
-        if (!storage.authorizeDownload(tenantId, storageKey, authorization)) throw new SecurityException("Unauthorized download");
+        if (!storage.authorizeDownload(tenantId, assetId, authorization)) throw new SecurityException("Unauthorized download");
         byte[] content = storage.get(tenantId, storageKey);
         if (content == null) throw new IllegalArgumentException("Source asset missing");
+        String actualSha256 = sha256(content);
+        if (!MessageDigest.isEqual(actualSha256.getBytes(StandardCharsets.US_ASCII),
+                asset.get("sha256").toString().getBytes(StandardCharsets.US_ASCII))) {
+            throw new IllegalStateException("Stored asset checksum does not match its registration");
+        }
         audit(tenantId, "platform-api", "ASSET_DOWNLOADED", "ASSET", assetId,
             Map.of("sha256", asset.get("sha256"), "sizeBytes", content.length));
         return content;
@@ -154,9 +167,14 @@ public class AssetService {
         }
     }
 
+    @Transactional
     public String createDownloadAuthorization(String tenantId, String assetId) {
-        Map<String, Object> asset = get(tenantId, assetId);
-        return storage.createDownloadAuthorization(tenantId, (String) asset.get("storageKey"), 300);
+        get(tenantId, assetId);
+        String authorization = storage.createDownloadAuthorization(
+            tenantId, assetId, DOWNLOAD_GRANT_TTL_SECONDS);
+        audit(tenantId, "platform-api", "ASSET_DOWNLOAD_GRANT_CREATED", "ASSET", assetId,
+            Map.of("expiresInSeconds", DOWNLOAD_GRANT_TTL_SECONDS));
+        return authorization;
     }
 
     static boolean hasValidSignature(byte[] bytes, String mediaType) {

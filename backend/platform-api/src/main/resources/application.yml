@@ -47,8 +47,16 @@ security:
     hmac-secret: ${JWT_HMAC_SECRET}
 
 object-storage:
+  provider: ${OBJECT_STORAGE_PROVIDER:local}
   signing-secret: ${OBJECT_STORAGE_SIGNING_SECRET}
   root: ${OBJECT_STORAGE_ROOT:./data/object-storage}
+  s3:
+    bucket: ${OBJECT_STORAGE_S3_BUCKET:}
+    region: ${OBJECT_STORAGE_S3_REGION:us-east-1}
+    endpoint: ${OBJECT_STORAGE_S3_ENDPOINT:}
+    path-style: ${OBJECT_STORAGE_S3_PATH_STYLE:false}
+    access-key: ${OBJECT_STORAGE_S3_ACCESS_KEY:}
+    secret-key: ${OBJECT_STORAGE_S3_SECRET_KEY:}
 
 rabbitmq:
   enabled: ${RABBITMQ_ENABLED:true}

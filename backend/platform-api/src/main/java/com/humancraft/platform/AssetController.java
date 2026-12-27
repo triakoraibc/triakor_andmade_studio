@@ -1,11 +1,13 @@
 package com.humancraft.platform;
 
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -30,7 +32,7 @@ public class AssetController {
             @RequestParam("file") MultipartFile file) {
         try {
             tenantAuthorization.requireMembership(tenantId);
-            return ResponseEntity.status(HttpStatus.CREATED).body(assets.register(tenantId, file));
+            return ResponseEntity.status(HttpStatus.CREATED).body(publicAsset(assets.register(tenantId, file)));
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                 "code", "TENANT_FORBIDDEN",
@@ -50,7 +52,7 @@ public class AssetController {
     public ResponseEntity<byte[]> download(
             @RequestHeader("X-Tenant-ID") String tenantId,
             @RequestParam("assetId") String assetId,
-            @RequestParam("authorization") String authorization) {
+            @RequestHeader("X-Download-Grant") String authorization) {
         try {
             tenantAuthorization.requireMembership(tenantId);
             return ResponseEntity.ok(assets.download(tenantId, assetId, authorization));
@@ -59,5 +61,38 @@ public class AssetController {
         } catch (IllegalArgumentException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
         }
+    }
+
+    @GetMapping("/{assetId}/download-grant")
+    public ResponseEntity<Map<String, Object>> downloadGrant(
+            @RequestHeader("X-Tenant-ID") String tenantId,
+            @PathVariable String assetId) {
+        try {
+            tenantAuthorization.requireMembership(tenantId);
+            return ResponseEntity.ok(Map.of(
+                "grant", assets.createDownloadAuthorization(tenantId, assetId),
+                "expiresInSeconds", AssetService.DOWNLOAD_GRANT_TTL_SECONDS));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                "code", "TENANT_FORBIDDEN",
+                "message", "Authenticated principal is not authorized for this tenant",
+                "retryable", false
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                "code", "ASSET_NOT_FOUND",
+                "message", "Asset was not found",
+                "retryable", false
+            ));
+        }
+    }
+
+    private Map<String, Object> publicAsset(Map<String, Object> asset) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        for (String field : List.of(
+                "id", "tenantId", "originalName", "mediaType", "sizeBytes", "sha256", "status")) {
+            if (asset.get(field) != null) response.put(field, asset.get(field));
+        }
+        return Map.copyOf(response);
     }
 }

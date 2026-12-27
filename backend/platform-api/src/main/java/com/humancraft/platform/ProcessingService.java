@@ -352,7 +352,7 @@ public class ProcessingService {
             if (!actualSha256.equals(existing.get("sha256"))) {
                 throw new IllegalStateException("A different result is already registered for this job");
             }
-            return existing;
+            return publicResult(existing);
         }
         if ("CANCELLED".equals(job.get("status"))) {
             return workerStatus(job, false);
@@ -389,7 +389,7 @@ public class ProcessingService {
         jobs.put(tenantId + ":" + job.get("idempotencyKey"), job);
         audit(tenantId, "image-worker", "PROCESSING_RESULT_REGISTERED", "PROCESSING_RESULT", (String) result.get("id"),
             Map.of("jobId", jobId, "assetId", job.get("assetId"), "sha256", actualSha256, "sizeBytes", content.length));
-        return result;
+        return publicResult(result);
     }
 
     @Transactional
@@ -460,7 +460,40 @@ public class ProcessingService {
     @Transactional(readOnly = true)
     public Map<String, Object> getResult(String tenantId, String jobId) {
         setTenantContext(tenantId);
-        return queryResult(UUID.fromString(tenantId), UUID.fromString(jobId));
+        return publicResult(queryResult(UUID.fromString(tenantId), UUID.fromString(jobId)));
+    }
+
+    @Transactional
+    public String createResultDownloadAuthorization(String tenantId, String jobId) {
+        setTenantContext(tenantId);
+        Map<String, Object> result = queryResult(UUID.fromString(tenantId), UUID.fromString(jobId));
+        String authorization = storage.createDownloadAuthorization(
+            tenantId, (String) result.get("id"), AssetService.DOWNLOAD_GRANT_TTL_SECONDS);
+        audit(tenantId, "platform-api", "PROCESSING_RESULT_DOWNLOAD_GRANT_CREATED",
+            "PROCESSING_RESULT", (String) result.get("id"),
+            Map.of("jobId", jobId, "expiresInSeconds", AssetService.DOWNLOAD_GRANT_TTL_SECONDS));
+        return authorization;
+    }
+
+    @Transactional
+    public byte[] downloadResult(String tenantId, String jobId, String authorization) {
+        setTenantContext(tenantId);
+        Map<String, Object> result = queryResult(UUID.fromString(tenantId), UUID.fromString(jobId));
+        String resultId = (String) result.get("id");
+        if (!storage.authorizeDownload(tenantId, resultId, authorization)) {
+            throw new SecurityException("Unauthorized result download");
+        }
+        byte[] content = storage.get(tenantId, (String) result.get("storageKey"));
+        if (content == null) throw new IllegalArgumentException("Processing result is missing");
+        String actualSha256 = sha256(content);
+        if (content.length != ((Number) result.get("sizeBytes")).longValue()
+                || !MessageDigest.isEqual(actualSha256.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                    result.get("sha256").toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
+            throw new IllegalStateException("Stored result checksum does not match its registration");
+        }
+        audit(tenantId, "platform-api", "PROCESSING_RESULT_DOWNLOADED", "PROCESSING_RESULT", resultId,
+            Map.of("jobId", jobId, "sha256", actualSha256, "sizeBytes", content.length));
+        return content;
     }
 
     public int queueDepth() { return queue.size(); }
@@ -566,6 +599,12 @@ public class ProcessingService {
         } catch (org.springframework.dao.EmptyResultDataAccessException e) {
             throw new IllegalArgumentException("Result not found");
         }
+    }
+
+    private Map<String, Object> publicResult(Map<String, Object> result) {
+        Map<String, Object> response = new java.util.LinkedHashMap<>(result);
+        response.remove("storageKey");
+        return Map.copyOf(response);
     }
 
     public record WorkerSource(byte[] content, String mediaType, String sha256) {}
