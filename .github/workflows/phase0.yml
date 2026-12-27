@@ -92,6 +92,7 @@ jobs:
       JWT_AUDIENCE: humancraft-platform-api
       RABBITMQ_ENABLED: "false"
       SPRING_RABBITMQ_DYNAMIC: "false"
+      MANAGEMENT_HEALTH_RABBIT_ENABLED: "false"
       PLATFORM_API_PORT: "18080"
     steps:
       - uses: actions/checkout@v6
