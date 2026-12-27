@@ -1,0 +1,65 @@
+server:
+  port: ${PLATFORM_API_PORT:8080}
+
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://127.0.0.1:55432/humancraft}
+    username: ${SPRING_DATASOURCE_USERNAME:humancraft_app}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 21MB
+  flyway:
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    baseline-version: 1
+    user: ${SPRING_FLYWAY_USERNAME:humancraft}
+    password: ${SPRING_FLYWAY_PASSWORD:${POSTGRES_PASSWORD}}
+    placeholders:
+      app-db-password: ${HUMANCRAFT_APP_DB_PASSWORD:}
+      app-db-role: humancraft_app
+  rabbitmq:
+    host: ${RABBITMQ_HOST:127.0.0.1}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    virtual-host: ${RABBITMQ_VHOST:/}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+security:
+  jwt:
+    issuer: ${JWT_ISSUER}
+    audience: ${JWT_AUDIENCE:humancraft-platform-api}
+    hmac-secret: ${JWT_HMAC_SECRET}
+
+object-storage:
+  signing-secret: ${OBJECT_STORAGE_SIGNING_SECRET}
+  root: ${OBJECT_STORAGE_ROOT:./data/object-storage}
+
+rabbitmq:
+  enabled: ${RABBITMQ_ENABLED:true}
+  queue: ${RABBITMQ_QUEUE:humancraft.processing}
+  retry-queue: ${RABBITMQ_RETRY_QUEUE:humancraft.processing.retry}
+  dead-letter-queue: ${RABBITMQ_DEAD_LETTER_QUEUE:humancraft.processing.dead}
+  retry-delay-ms: ${RABBITMQ_RETRY_DELAY_MS:2000}
+  confirm-timeout-ms: ${RABBITMQ_CONFIRM_TIMEOUT_MS:10000}
+  publisher-poll-ms: ${RABBITMQ_PUBLISHER_POLL_MS:500}
+  publisher-batch-size: ${RABBITMQ_PUBLISHER_BATCH_SIZE:20}
+
+worker:
+  shared-token: ${WORKER_SHARED_TOKEN:}
+

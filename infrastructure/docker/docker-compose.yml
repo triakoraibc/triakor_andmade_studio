@@ -1,0 +1,153 @@
+name: humancraft-studio
+
+services:
+  platform-api:
+    build:
+      context: ../../backend/platform-api
+      dockerfile: Dockerfile
+    environment:
+      PLATFORM_API_PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-humancraft}
+      SPRING_DATASOURCE_USERNAME: ${SPRING_DATASOURCE_USERNAME:?Set SPRING_DATASOURCE_USERNAME in .env}
+      SPRING_DATASOURCE_PASSWORD: ${HUMANCRAFT_APP_DB_PASSWORD:?Set HUMANCRAFT_APP_DB_PASSWORD in .env}
+      SPRING_FLYWAY_USERNAME: ${POSTGRES_USER:-humancraft}
+      SPRING_FLYWAY_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HUMANCRAFT_APP_DB_PASSWORD: ${HUMANCRAFT_APP_DB_PASSWORD:?Set HUMANCRAFT_APP_DB_PASSWORD in .env}
+      JWT_ISSUER: ${JWT_ISSUER:?Set JWT_ISSUER in .env}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-humancraft-platform-api}
+      JWT_HMAC_SECRET: ${JWT_HMAC_SECRET:?Set JWT_HMAC_SECRET in .env}
+      OBJECT_STORAGE_SIGNING_SECRET: ${OBJECT_STORAGE_SIGNING_SECRET:?Set OBJECT_STORAGE_SIGNING_SECRET in .env}
+      OBJECT_STORAGE_ROOT: /app/data/object-storage
+      RABBITMQ_ENABLED: "true"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-humancraft.processing}
+      RABBITMQ_RETRY_QUEUE: ${RABBITMQ_RETRY_QUEUE:-humancraft.processing.retry}
+      RABBITMQ_DEAD_LETTER_QUEUE: ${RABBITMQ_DEAD_LETTER_QUEUE:-humancraft.processing.dead}
+      RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-2000}
+      WORKER_SHARED_TOKEN: ${WORKER_SHARED_TOKEN:?Set WORKER_SHARED_TOKEN in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - default
+      - processing
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ../../backend/platform-api/data/object-storage:/app/data/object-storage
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/actuator/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  postgres:
+    image: postgres:18.1-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-humancraft}
+      POSTGRES_USER: ${POSTGRES_USER:-humancraft}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HUMANCRAFT_APP_DB_PASSWORD: ${HUMANCRAFT_APP_DB_PASSWORD:?Set HUMANCRAFT_APP_DB_PASSWORD in .env}
+    ports:
+      - "55432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U humancraft -d humancraft"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4.6-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4.1.4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USERNAME:?Set RABBITMQ_ADMIN_USERNAME in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?Set RABBITMQ_ADMIN_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    networks:
+      - default
+      - processing
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  image-worker:
+    build:
+      context: ../../workers/image-worker
+      dockerfile: Dockerfile
+    environment:
+      PLATFORM_API_URL: ${PLATFORM_API_URL:-http://platform-api:8080}
+      WORKER_SHARED_TOKEN: ${WORKER_SHARED_TOKEN:?Set WORKER_SHARED_TOKEN in .env}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-humancraft.processing}
+      RABBITMQ_RETRY_QUEUE: ${RABBITMQ_RETRY_QUEUE:-humancraft.processing.retry}
+      RABBITMQ_DEAD_LETTER_QUEUE: ${RABBITMQ_DEAD_LETTER_QUEUE:-humancraft.processing.dead}
+      RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-2000}
+      WORKER_TEST_FAIL_JOB_ID: ${WORKER_TEST_FAIL_JOB_ID:-}
+      WORKER_TEST_FAIL_FIRST_ATTEMPTS: ${WORKER_TEST_FAIL_FIRST_ATTEMPTS:-0}
+      WORKER_TEST_PROCESSING_DELAY_SECONDS: ${WORKER_TEST_PROCESSING_DELAY_SECONDS:-0}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8091:8091"
+    networks:
+      - processing
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.50
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/ready', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  postgres-data:
+
+networks:
+  processing:
+    internal: true
