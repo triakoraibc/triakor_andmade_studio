@@ -4,17 +4,24 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
+        working-directory: apps/web
+      - run: npm audit --audit-level=high
+        working-directory: apps/web
+      - run: npm run lint
         working-directory: apps/web
       - run: npm run build
         working-directory: apps/web
@@ -22,26 +29,167 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: microsoft
           java-version: 17
           cache: maven
-      - run: mvn test
+      - run: mvn --batch-mode --no-transfer-progress test
         working-directory: backend/platform-api
 
   worker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: workers/image-worker/requirements.txt
       - run: pip install -r requirements.txt
         working-directory: workers/image-worker
-      - run: python -m compileall -q main.py
+      - run: pip install pip-audit && pip-audit -r requirements.txt
         working-directory: workers/image-worker
+      - run: python -m unittest discover -s tests -p "test_*.py"
+        working-directory: workers/image-worker
+      - run: python -m compileall -q main.py tests
+        working-directory: workers/image-worker
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 17
+      - uses: android-actions/setup-android@v4
+      - run: ./gradlew --no-daemon --max-workers=1 clean test assembleDebug assembleDebugAndroidTest
+        working-directory: apps/android
+
+  migration-validation:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.1-alpine
+        env:
+          POSTGRES_DB: humancraft
+          POSTGRES_USER: humancraft
+          POSTGRES_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U humancraft -d humancraft"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      POSTGRES_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/humancraft
+      SPRING_DATASOURCE_USERNAME: humancraft_app
+      SPRING_FLYWAY_USERNAME: humancraft
+      SPRING_FLYWAY_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
+      JWT_ISSUER: https://ci.invalid
+      JWT_AUDIENCE: humancraft-platform-api
+      RABBITMQ_ENABLED: "false"
+      SPRING_RABBITMQ_DYNAMIC: "false"
+      PLATFORM_API_PORT: "18080"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 17
+          cache: maven
+      - name: Generate ephemeral application secrets
+        run: |
+          app_password="$(openssl rand -hex 32)"
+          printf 'HUMANCRAFT_APP_DB_PASSWORD=%s\n' "$app_password" >> "$GITHUB_ENV"
+          printf 'SPRING_DATASOURCE_PASSWORD=%s\n' "$app_password" >> "$GITHUB_ENV"
+          printf 'JWT_HMAC_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          printf 'OBJECT_STORAGE_SIGNING_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          printf 'OBJECT_STORAGE_ROOT=%s/object-storage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Apply migrations and verify application startup
+        working-directory: backend/platform-api
+        run: |
+          mvn --batch-mode --no-transfer-progress spring-boot:run > "$RUNNER_TEMP/platform-api.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/actuator/health > /dev/null; then
+              echo "Application started after Flyway migration validation."
+              exit 0
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/platform-api.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/platform-api.log"
+          echo "Application did not become healthy after migration."
+          exit 1
+
+  s3-storage-validation:
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        image: localstack/localstack:4.14.0
+        env:
+          SERVICES: s3
+          DEBUG: "0"
+        ports:
+          - 4566:4566
+    env:
+      S3_COMPATIBLE_ENDPOINT: http://127.0.0.1:4566
+      S3_COMPATIBLE_BUCKET: humancraft-test
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 17
+          cache: maven
+      - name: Wait for the S3-compatible service
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:4566/_localstack/health \
+                | grep -q '"s3": "running"'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "LocalStack S3 did not become healthy."
+          exit 1
+      - run: mvn --batch-mode --no-transfer-progress -Dtest=S3ObjectStorageIntegrationTest test
+        working-directory: backend/platform-api
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: high
 
